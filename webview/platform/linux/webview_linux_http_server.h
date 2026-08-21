@@ -14,12 +14,15 @@
 
 namespace Webview {
 
+struct NetworkConfig;
+
 class HttpServer : public QTcpServer {
 public:
 	using Guard = gsl::final_action<std::function<void()>>;
 
 	HttpServer(
 		const QByteArray &password,
+		const NetworkConfig &network,
 		const std::function<void(
 			QTcpSocket *socket,
 			const QByteArray &id,

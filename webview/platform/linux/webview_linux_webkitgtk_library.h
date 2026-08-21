@@ -129,6 +129,7 @@ typedef struct _WebKitCookieManager WebKitCookieManager;
 typedef struct _WebKitAuthenticationRequest WebKitAuthenticationRequest;
 typedef struct _WebKitCredential WebKitCredential;
 typedef struct _WebKitPermissionRequest WebKitPermissionRequest;
+typedef struct _WebKitNetworkProxySettings WebKitNetworkProxySettings;
 
 typedef enum {
 	GTK_WINDOW_TOPLEVEL,
@@ -206,6 +207,12 @@ typedef enum {
 	WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION,
 	WEBKIT_CREDENTIAL_PERSISTENCE_PERMANENT,
 } WebKitCredentialPersistence;
+
+typedef enum {
+	WEBKIT_NETWORK_PROXY_MODE_DEFAULT,
+	WEBKIT_NETWORK_PROXY_MODE_NO_PROXY,
+	WEBKIT_NETWORK_PROXY_MODE_CUSTOM,
+} WebKitNetworkProxyMode;
 
 typedef enum {
 	WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS,
@@ -404,6 +411,8 @@ inline WebKitNavigationAction *(*webkit_navigation_policy_decision_get_navigatio
 	WebKitNavigationPolicyDecision *decision);
 inline WebKitURIRequest *(*webkit_navigation_action_get_request)(
 	WebKitNavigationAction *navigation);
+inline gboolean (*webkit_navigation_action_is_user_gesture)(
+	WebKitNavigationAction *navigation);
 inline const gchar *(*webkit_uri_request_get_uri)(WebKitURIRequest *request);
 inline void (*webkit_policy_decision_ignore)(WebKitPolicyDecision *decision);
 
@@ -486,8 +495,25 @@ inline WebKitNetworkSession *(*webkit_network_session_new)(
 	const char* cache_directory);
 inline WebKitCookieManager *(*webkit_network_session_get_cookie_manager)(
 	WebKitNetworkSession *session);
+inline void (*webkit_network_session_set_proxy_settings)(
+	WebKitNetworkSession *session,
+	WebKitNetworkProxyMode proxy_mode,
+	WebKitNetworkProxySettings *proxy_settings);
 inline WebKitCookieManager *(*webkit_website_data_manager_get_cookie_manager)(
 	WebKitWebsiteDataManager *manager);
+inline void (*webkit_website_data_manager_set_network_proxy_settings)(
+	WebKitWebsiteDataManager *manager,
+	WebKitNetworkProxyMode proxy_mode,
+	WebKitNetworkProxySettings *proxy_settings);
+inline void (*webkit_web_context_set_network_proxy_settings)(
+	WebKitWebContext *context,
+	WebKitNetworkProxyMode proxy_mode,
+	WebKitNetworkProxySettings *proxy_settings);
+inline WebKitNetworkProxySettings *(*webkit_network_proxy_settings_new)(
+	const gchar *default_proxy_uri,
+	const gchar *const *ignore_hosts);
+inline void (*webkit_network_proxy_settings_free)(
+	WebKitNetworkProxySettings *proxy_settings);
 inline void (*webkit_cookie_manager_set_accept_policy)(
 	WebKitCookieManager *cookie_manager,
 	WebKitCookieAcceptPolicy policy);
@@ -498,11 +524,26 @@ inline const gchar *(*webkit_authentication_request_get_host)(
 	WebKitAuthenticationRequest *request);
 inline guint (*webkit_authentication_request_get_port)(
 	WebKitAuthenticationRequest *request);
+inline gboolean (*webkit_authentication_request_is_for_proxy)(
+	WebKitAuthenticationRequest *request);
+inline gboolean (*webkit_authentication_request_is_retry)(
+	WebKitAuthenticationRequest *request);
+inline void (*webkit_authentication_request_cancel)(
+	WebKitAuthenticationRequest *request);
 inline WebKitCredential *(*webkit_credential_new)(
 	const gchar *username,
 	const gchar *password,
 	WebKitCredentialPersistence persistence);
 inline void (*webkit_credential_free)(WebKitCredential *credential);
+inline void (*webkit_settings_set_enable_dns_prefetching)(
+	WebKitSettings *settings,
+	gboolean enabled);
+inline void (*webkit_settings_set_enable_media_stream)(
+	WebKitSettings *settings,
+	gboolean enabled);
+inline void (*webkit_settings_set_enable_webrtc)(
+	WebKitSettings *settings,
+	gboolean enabled);
 inline GType (*webkit_clipboard_permission_request_get_type)(void);
 inline void (*webkit_permission_request_deny)(
 	WebKitPermissionRequest *request);

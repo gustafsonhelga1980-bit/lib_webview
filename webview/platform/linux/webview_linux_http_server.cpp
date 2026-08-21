@@ -6,10 +6,14 @@
 //
 #include "webview/platform/linux/webview_linux_http_server.h"
 
+#include "webview/webview_interface.h"
+
 #include <QtCore/QPointer>
 #include <QtNetwork/QTcpSocket>
 #include <QtNetwork/QNetworkAccessManager>
+#include <QtNetwork/QAuthenticator>
 #include <QtNetwork/QNetworkReply>
+#include <QtNetwork/QNetworkProxy>
 
 #include <crl/crl.h>
 
@@ -25,6 +29,7 @@ struct HttpServer::Private {
 		const std::shared_ptr<Guard> &guard);
 
 	QNetworkAccessManager manager;
+	NetworkConfig network;
 	QByteArray password;
 	std::function<void(
 		QTcpSocket *socket,
@@ -160,6 +165,7 @@ bool HttpServer::Private::processRedirect(
 
 HttpServer::HttpServer(
 		const QByteArray &password,
+		const NetworkConfig &network,
 		const std::function<void(
 			QTcpSocket *socket,
 			const QByteArray &id,
@@ -168,6 +174,31 @@ HttpServer::HttpServer(
 : _private(std::make_unique<Private>()) {
 	_private->password = password;
 	_private->handler = handler;
+	_private->network = network;
+	setProxy(QNetworkProxy::NoProxy);
+	if (network.mode == NetworkMode::HttpProxy) {
+		_private->manager.setProxy(QNetworkProxy(
+			QNetworkProxy::HttpProxy,
+			QString::fromStdString(network.proxy.host),
+			network.proxy.port,
+			QString::fromStdString(network.proxy.username),
+			QString::fromStdString(network.proxy.password)));
+		connect(
+			&_private->manager,
+			&QNetworkAccessManager::proxyAuthenticationRequired,
+			this,
+			[=](const QNetworkProxy &proxy, QAuthenticator *authenticator) {
+				const auto &expected = _private->network.proxy;
+				if (proxy.hostName() != QString::fromStdString(expected.host)
+					|| proxy.port() != expected.port) {
+					return;
+				}
+				authenticator->setUser(
+					QString::fromStdString(expected.username));
+				authenticator->setPassword(
+					QString::fromStdString(expected.password));
+			});
+	}
 
 	connect(this, &QTcpServer::newConnection, [=] {
 		while (const auto socket = nextPendingConnection()) {

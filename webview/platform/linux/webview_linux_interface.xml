@@ -17,6 +17,9 @@
 		<method name='NavigationDone'>
 			<arg type='b' name='success' direction='in'/>
 		</method>
+		<method name='ExternalNavigation'>
+			<arg type='s' name='uri' direction='in'/>
+		</method>
 		<method name='ExternalWindowClosed'/>
 		<method name='ScriptDialog'>
 			<arg type='i' name='type' direction='in'/>
@@ -55,6 +58,13 @@
 			<arg type='i' name='initialWidth' direction='in'/>
 			<arg type='i' name='initialHeight' direction='in'/>
 			<arg type='b' name='allowThirdPartyCookies' direction='in'/>
+			<arg type='i' name='networkMode' direction='in'/>
+			<arg type='s' name='proxyHost' direction='in'/>
+			<arg type='q' name='proxyPort' direction='in'/>
+			<arg type='s' name='proxyUsername' direction='in'/>
+			<arg type='s' name='proxyPassword' direction='in'/>
+			<arg type='q' name='dataPort' direction='in'/>
+			<arg type='s' name='dataPassword' direction='in'/>
 		</method>
 		<method name='Reload'/>
 		<method name='Resolve'>

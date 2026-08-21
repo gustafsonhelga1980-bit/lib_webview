@@ -32,8 +32,12 @@
 #include <QtWidgets/QWidget>
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <signal.h>
+#include <unistd.h>
 #include <vector>
 #ifdef DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
 #include <QtQuickWidgets/QQuickWidget>
@@ -67,6 +71,209 @@ constexpr auto kExternalMessageType = "tdesktop_external_bot_webapp";
 constexpr auto kExternalShellSource = "shell";
 constexpr auto kMaxPopupAnchorDimension = 32768;
 constexpr auto kMaxWaylandPopupAnchorHandleBytes = 4096;
+
+[[nodiscard]] bool ValidCredential(const std::string &value) {
+	return !value.empty()
+		&& value.size() <= 255
+		&& value.find('\0') == std::string::npos;
+}
+
+[[nodiscard]] std::optional<pid_t> ParseProcessId(gi::cstring_v value) {
+	if (!value) {
+		return std::nullopt;
+	}
+	const auto begin = value.begin();
+	auto result = pid_t();
+	const auto parsed = std::from_chars(begin, value.end(), result);
+	return (parsed.ec == std::errc())
+		&& (parsed.ptr == value.end())
+		&& (result > 0)
+		? std::make_optional(result)
+		: std::nullopt;
+}
+
+[[nodiscard]] bool SignalProcessGroup(pid_t processGroup) {
+	if (processGroup <= 0) {
+		return false;
+	} else if (::kill(-processGroup, SIGKILL) == 0 || errno == ESRCH) {
+		return true;
+	}
+	LOG(("WebView Error: Could not stop helper process group."));
+	return false;
+}
+
+[[nodiscard]] bool WaitForSubprocessExit(Gio::Subprocess process) {
+	constexpr auto kWaitAttempts = 100;
+	constexpr auto kWaitSliceMicroseconds = 10 * 1000;
+	if (!process) {
+		return true;
+	}
+	const auto completed = std::make_shared<std::optional<bool>>();
+	process.wait_async([process, completed](
+			GObject::Object,
+			Gio::AsyncResult result) mutable {
+		const auto waited = process.wait_finish(result);
+		*completed = waited && *waited;
+	});
+	for (auto attempt = 0; attempt != kWaitAttempts; ++attempt) {
+		GLib::MainContext::default_().iteration(false);
+		if (completed->has_value()) {
+			return **completed;
+		}
+		g_usleep(kWaitSliceMicroseconds);
+	}
+	GLib::MainContext::default_().iteration(false);
+	if (completed->has_value()) {
+		return **completed;
+	}
+	LOG(("WebView Error: Helper process did not exit."));
+	return false;
+}
+
+[[nodiscard]] bool WaitForProcessGroupExit(pid_t processGroup) {
+	constexpr auto kWaitAttempts = 100;
+	constexpr auto kWaitSliceMicroseconds = 10 * 1000;
+	if (processGroup <= 0) {
+		return true;
+	}
+	for (auto attempt = 0; attempt != kWaitAttempts; ++attempt) {
+		errno = 0;
+		if (::kill(-processGroup, 0) != 0) {
+			if (errno == ESRCH) {
+				return true;
+			}
+			LOG(("WebView Error: Could not verify helper process group."));
+			return false;
+		}
+		g_usleep(kWaitSliceMicroseconds);
+	}
+	LOG(("WebView Error: Helper process group did not exit."));
+	return false;
+}
+
+enum class StoredProcessState {
+	Invalid,
+	Matching,
+	Terminated,
+};
+
+[[nodiscard]] StoredProcessState VerifyStoredProcess(
+		Gio::Subprocess process,
+		pid_t processId,
+		pid_t processGroup,
+		bool identityEstablished) {
+	if (!process
+		|| !identityEstablished
+		|| processId <= 0
+		|| processGroup != processId) {
+		return StoredProcessState::Invalid;
+	}
+	const auto currentId = ParseProcessId(process.get_identifier());
+	if (!currentId) {
+		return StoredProcessState::Terminated;
+	} else if (*currentId != processId) {
+		return StoredProcessState::Invalid;
+	}
+	errno = 0;
+	const auto currentGroup = ::getpgid(processId);
+	return (currentGroup == processGroup)
+		? StoredProcessState::Matching
+		: (currentGroup < 0 && errno == ESRCH)
+		? StoredProcessState::Terminated
+		: StoredProcessState::Invalid;
+}
+
+[[nodiscard]] bool ValidNetworkConfig(const NetworkConfig &network) {
+	switch (network.mode) {
+	case NetworkMode::System:
+		return true;
+	case NetworkMode::HttpProxy:
+		return network.proxy.host == kDataHost
+			&& network.proxy.port
+			&& ValidCredential(network.proxy.username)
+			&& ValidCredential(network.proxy.password);
+	case NetworkMode::Denied:
+		return false;
+	}
+	return false;
+}
+
+[[nodiscard]] bool ManagedNavigationAllowed(std::string_view value) {
+	const auto parsed = QUrl(
+		QString::fromUtf8(value.data(), value.size()),
+		QUrl::StrictMode);
+	if (!parsed.isValid()) {
+		return false;
+	}
+	const auto scheme = parsed.scheme();
+	return scheme.compare(u"http"_q, Qt::CaseInsensitive) == 0
+		|| scheme.compare(u"https"_q, Qt::CaseInsensitive) == 0
+		|| scheme.compare(u"about"_q, Qt::CaseInsensitive) == 0
+		|| scheme.compare(u"blob"_q, Qt::CaseInsensitive) == 0
+		|| scheme.compare(u"data"_q, Qt::CaseInsensitive) == 0;
+}
+
+[[nodiscard]] bool ConfigureNetworkProxy(
+		const NetworkConfig &network,
+		std::uint16_t dataPort,
+		WebKitNetworkSession *session,
+		WebKitWebsiteDataManager *data,
+		WebKitWebContext *context) {
+	if (network.mode == NetworkMode::System) {
+		return true;
+	} else if (!ValidNetworkConfig(network)
+		|| !webkit_network_proxy_settings_new
+		|| !webkit_network_proxy_settings_free
+		|| !webkit_authentication_request_is_for_proxy
+		|| !webkit_authentication_request_is_retry
+		|| !webkit_authentication_request_cancel
+		|| !webkit_settings_set_enable_dns_prefetching
+		|| !webkit_settings_set_enable_media_stream
+		|| !webkit_settings_set_enable_webrtc) {
+		return false;
+	}
+	const auto uri = std::format(
+		"http://{}:{}",
+		network.proxy.host,
+		network.proxy.port);
+	const auto ignored = dataPort
+		? std::format("{}:{}", kDataHost, dataPort)
+		: std::string();
+	const char *ignoreHosts[] = {
+		ignored.empty() ? nullptr : ignored.c_str(),
+		nullptr,
+	};
+	const auto settings = webkit_network_proxy_settings_new(
+		uri.c_str(),
+		ignored.empty() ? nullptr : ignoreHosts);
+	if (!settings) {
+		return false;
+	}
+	const auto guard = gsl::finally([&] {
+		webkit_network_proxy_settings_free(settings);
+	});
+	if (session && webkit_network_session_set_proxy_settings) {
+		webkit_network_session_set_proxy_settings(
+			session,
+			WEBKIT_NETWORK_PROXY_MODE_CUSTOM,
+			settings);
+		return true;
+	} else if (data
+			&& webkit_website_data_manager_set_network_proxy_settings) {
+		webkit_website_data_manager_set_network_proxy_settings(
+			data,
+			WEBKIT_NETWORK_PROXY_MODE_CUSTOM,
+			settings);
+		return true;
+	} else if (context && webkit_web_context_set_network_proxy_settings) {
+		webkit_web_context_set_network_proxy_settings(
+			context,
+			WEBKIT_NETWORK_PROXY_MODE_CUSTOM,
+			settings);
+		return true;
+	}
+	return false;
+}
 
 #ifdef DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
 void (* const SetGraphicsApi)(QSGRendererInterface::GraphicsApi) =
@@ -485,8 +692,11 @@ public:
 		bool remoting = true,
 		WindowMode mode = WindowMode::Embedded);
 	~Instance();
+	[[nodiscard]] bool creationSucceeded() const override;
+	void detachCallbacks() override;
+	[[nodiscard]] bool shutdown() override;
 
-	bool create(Config config);
+	bool initialize(Config config);
 	ResolveResult resolve();
 	bool startDataServer();
 
@@ -517,6 +727,7 @@ public:
 	int exec();
 
 private:
+	bool create(Config config);
 	void scriptMessageReceived(void *message);
 	bool handleShellControlMessage(const std::string &message);
 	void beginShellMove(const QJsonObject &arguments);
@@ -545,6 +756,7 @@ private:
 	void scheduleQueuedEvals();
 	bool authenticate(WebKitAuthenticationRequest *request);
 	bool permissionRequest(WebKitPermissionRequest *request);
+	[[nodiscard]] bool applyNetworkProxy();
 
 	std::string dataDomain();
 	void dataRequest(
@@ -557,7 +769,7 @@ private:
 		const std::shared_ptr<HttpServer::Guard> &guard);
 
 	void startProcess();
-	void stopProcess();
+	[[nodiscard]] bool stopProcess();
 	void updateHistoryStates();
 
 	void registerMasterMethodHandlers();
@@ -584,6 +796,15 @@ private:
 	Gio::DBusServer _dbusServer;
 	Gio::DBusObjectManagerServer _dbusObjectManager;
 	Gio::Subprocess _serviceProcess;
+	pid_t _serviceProcessId = 0;
+	pid_t _serviceProcessGroup = 0;
+	bool _serviceProcessIdentityEstablished = false;
+	bool _serviceProcessGroupSignalAttempted = false;
+	bool _serviceProcessGroupSignalSucceeded = false;
+	bool _serviceProcessWaited = false;
+	bool _stoppingProcess = false;
+	bool _ready = false;
+	bool _callbacksDetached = false;
 
 	Platform _platform = Platform::Any;
 	Ui::GL::Backend _glBackend;
@@ -593,6 +814,9 @@ private:
 
 	GtkWidget *_window = nullptr;
 	WebKitWebView *_webview = nullptr;
+	WebKitNetworkSession *_networkSession = nullptr;
+	WebKitWebsiteDataManager *_websiteDataManager = nullptr;
+	WebKitWebContext *_webContext = nullptr;
 	GtkCssProvider *_backgroundProvider = nullptr;
 	QString _waylandPopupAnchorHandle;
 	std::uint64_t _waylandPopupAnchorGeneration = 0;
@@ -609,6 +833,7 @@ private:
 	std::function<void(Message)> _messageHandler;
 	std::function<bool(std::string,bool)> _navigationStartHandler;
 	std::function<void(bool)> _navigationDoneHandler;
+	std::function<void(std::string)> _externalNavigationHandler;
 	std::function<void()> _externalWindowCloseHandler;
 	std::function<DialogResult(DialogArgs)> _dialogHandler;
 	AsyncDialogHandler _asyncDialogHandler;
@@ -618,6 +843,7 @@ private:
 	std::uint16_t _dataPort = 0;
 	std::string _dataPassword;
 	std::string _shellMessageToken;
+	NetworkConfig _network;
 	int _scriptDialogDepth = 0;
 	std::vector<std::string> _queuedScriptDialogEvals;
 	bool _loadFailed = false;
@@ -644,7 +870,7 @@ Instance::Instance(bool remoting, WindowMode mode)
 
 Instance::~Instance() {
 	if (_remoting) {
-		stopProcess();
+		[[maybe_unused]] const auto stopped = shutdown();
 	}
 	if (_backgroundProvider) {
 		g_object_unref(_backgroundProvider);
@@ -664,7 +890,38 @@ Instance::~Instance() {
 	}
 }
 
+bool Instance::creationSucceeded() const {
+	return _ready;
+}
+
+void Instance::detachCallbacks() {
+	_callbacksDetached = true;
+	_messageHandler = nullptr;
+	_navigationStartHandler = nullptr;
+	_navigationDoneHandler = nullptr;
+	_externalNavigationHandler = nullptr;
+	_externalWindowCloseHandler = nullptr;
+	_dialogHandler = nullptr;
+	_asyncDialogHandler = nullptr;
+	_dataRequestHandler = nullptr;
+	_interactionHandler = nullptr;
+	_dataServer.reset();
+}
+
+bool Instance::shutdown() {
+	return !_remoting || stopProcess();
+}
+
+bool Instance::initialize(Config config) {
+	_ready = create(std::move(config));
+	return _ready;
+}
+
 bool Instance::create(Config config) {
+	if (!ValidNetworkConfig(config.network)) {
+		return false;
+	}
+	_network = config.network;
 	if (_remoting) {
 		const auto resolveResult = resolve();
 		if (resolveResult != ResolveResult::Success) {
@@ -709,7 +966,9 @@ bool Instance::create(Config config) {
 #else // DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
 		if (_compositor) {
 			_platform = Platform::Any;
-			stopProcess();
+			if (!stopProcess()) {
+				return false;
+			}
 			startProcess();
 			return create(std::move(config));
 		}
@@ -720,6 +979,7 @@ bool Instance::create(Config config) {
 	_messageHandler = std::move(config.messageHandler);
 	_navigationStartHandler = std::move(config.navigationStartHandler);
 	_navigationDoneHandler = std::move(config.navigationDoneHandler);
+	_externalNavigationHandler = std::move(config.externalNavigationHandler);
 	_externalWindowCloseHandler = std::move(config.externalWindowCloseHandler);
 	_dialogHandler = std::move(config.dialogHandler);
 	_asyncDialogHandler = std::move(config.asyncDialogHandler);
@@ -730,6 +990,10 @@ bool Instance::create(Config config) {
 
 	if (_remoting) {
 		if (!_helper) {
+			return false;
+		}
+		if (_network.mode == NetworkMode::HttpProxy
+			&& !startDataServer()) {
 			return false;
 		}
 
@@ -747,6 +1011,13 @@ bool Instance::create(Config config) {
 		const auto margins = config.windowMargins;
 		const auto initialSize = config.initialSize;
 		const auto allowThirdPartyCookies = config.allowThirdPartyCookies;
+		const auto networkMode = int(_network.mode);
+		const auto proxyHost = _network.proxy.host;
+		const auto proxyPort = _network.proxy.port;
+		const auto proxyUsername = _network.proxy.username;
+		const auto proxyPassword = _network.proxy.password;
+		const auto dataPort = _dataPort;
+		const auto dataPassword = _dataPassword;
 		_helper.call_create(
 			debug,
 			r,
@@ -764,6 +1035,13 @@ bool Instance::create(Config config) {
 			initialSize.width(),
 			initialSize.height(),
 			allowThirdPartyCookies,
+			networkMode,
+			proxyHost,
+			proxyPort,
+			proxyUsername,
+			proxyPassword,
+			dataPort,
+			dataPassword,
 			crl::guard(&guard, [&](
 					GObject::Object source_object,
 					Gio::AsyncResult res) {
@@ -893,6 +1171,12 @@ bool Instance::create(Config config) {
 		WebKitNetworkSession *session = webkit_network_session_new(
 			baseData.c_str(),
 			baseCache.c_str());
+		_networkSession = session;
+		if (!applyNetworkProxy()) {
+			g_object_unref(session);
+			_networkSession = nullptr;
+			return false;
+		}
 		if (config.allowThirdPartyCookies) {
 			const auto manager = webkit_network_session_get_cookie_manager
 				? webkit_network_session_get_cookie_manager(session)
@@ -914,6 +1198,7 @@ bool Instance::create(Config config) {
 			"base-cache-directory", baseCache.c_str(),
 			"base-data-directory", baseData.c_str(),
 			nullptr);
+		_websiteDataManager = data;
 		if (config.allowThirdPartyCookies) {
 			const auto manager = webkit_website_data_manager_get_cookie_manager
 				? webkit_website_data_manager_get_cookie_manager(data)
@@ -926,6 +1211,14 @@ bool Instance::create(Config config) {
 		}
 		WebKitWebContext *context
 			= webkit_web_context_new_with_website_data_manager(data);
+		_webContext = context;
+		if (!applyNetworkProxy()) {
+			g_object_unref(context);
+			g_object_unref(data);
+			_webContext = nullptr;
+			_websiteDataManager = nullptr;
+			return false;
+		}
 		g_object_unref(data);
 
 		_webview = WEBKIT_WEB_VIEW(webkit_web_view_new_with_context(context));
@@ -1168,6 +1461,17 @@ bool Instance::create(Config config) {
 			float(config.opaqueBg.blueF()),
 			float(config.opaqueBg.alphaF()) };
 	webkit_web_view_set_background_color(_webview, &rgba);
+	if (_network.mode == NetworkMode::HttpProxy) {
+		if (!webkit_settings_set_enable_dns_prefetching
+			|| !webkit_settings_set_enable_media_stream
+			|| !webkit_settings_set_enable_webrtc) {
+			return false;
+		}
+		const auto settings = webkit_web_view_get_settings(_webview);
+		webkit_settings_set_enable_dns_prefetching(settings, false);
+		webkit_settings_set_enable_media_stream(settings, false);
+		webkit_settings_set_enable_webrtc(settings, false);
+	}
 	if (_debug) {
 		WebKitSettings *settings = webkit_web_view_get_settings(_webview);
 		webkit_settings_set_enable_developer_extras(settings, true);
@@ -1418,6 +1722,16 @@ bool Instance::decidePolicy(
 			navigationDecision);
 	WebKitURIRequest *request = webkit_navigation_action_get_request(action);
 	const gchar *uri = webkit_uri_request_get_uri(request);
+	if (_network.mode == NetworkMode::HttpProxy
+		&& !ManagedNavigationAllowed(uri ? uri : "")) {
+		webkit_policy_decision_ignore(decision);
+		if (_master
+			&& webkit_navigation_action_is_user_gesture
+			&& webkit_navigation_action_is_user_gesture(action)) {
+			_master.call_external_navigation(uri ? uri : "", nullptr);
+		}
+		return true;
+	}
 	bool result = false;
 	if (_master) {
 		auto loop = GLib::MainLoop::new_();
@@ -1447,8 +1761,19 @@ bool Instance::decidePolicy(
 
 GtkWidget *Instance::createAnother(WebKitNavigationAction *action) {
 	WebKitURIRequest *request = webkit_navigation_action_get_request(action);
-	const std::string uri = webkit_uri_request_get_uri(request);
+	const auto value = webkit_uri_request_get_uri(request);
+	const auto uri = std::string(value ? value : "");
 	if (!_master) {
+		return nullptr;
+	} else if (_network.mode == NetworkMode::HttpProxy) {
+		if (webkit_navigation_action_is_user_gesture
+			&& webkit_navigation_action_is_user_gesture(action)) {
+			GLib::idle_add_once(crl::guard(this, [=] {
+				if (_master) {
+					_master.call_external_navigation(uri, nullptr);
+				}
+			}));
+		}
 		return nullptr;
 	}
 	_master.call_navigation_started(uri, true, [=](
@@ -1519,7 +1844,31 @@ bool Instance::scriptDialog(WebKitScriptDialog *dialog) {
 }
 
 bool Instance::authenticate(WebKitAuthenticationRequest *request) {
-	if (strcmp(webkit_authentication_request_get_host(request), kDataHost)
+	if (webkit_authentication_request_is_for_proxy
+		&& webkit_authentication_request_is_for_proxy(request)) {
+		if (_network.mode != NetworkMode::HttpProxy) {
+			return false;
+		}
+		const auto host = webkit_authentication_request_get_host(request);
+		if (!host
+			|| strcmp(host, _network.proxy.host.c_str())
+			|| webkit_authentication_request_get_port(request)
+				!= _network.proxy.port
+			|| webkit_authentication_request_is_retry(request)) {
+			webkit_authentication_request_cancel(request);
+			return true;
+		}
+		const auto credential = webkit_credential_new(
+			_network.proxy.username.c_str(),
+			_network.proxy.password.c_str(),
+			WEBKIT_CREDENTIAL_PERSISTENCE_NONE);
+		webkit_authentication_request_authenticate(request, credential);
+		webkit_credential_free(credential);
+		return true;
+	}
+	const auto host = webkit_authentication_request_get_host(request);
+	if (!host
+		|| strcmp(host, kDataHost)
 			|| webkit_authentication_request_get_port(request) != _dataPort) {
 		return false;
 	}
@@ -1530,6 +1879,15 @@ bool Instance::authenticate(WebKitAuthenticationRequest *request) {
 	webkit_authentication_request_authenticate(request, credential);
 	webkit_credential_free(credential);
 	return true;
+}
+
+bool Instance::applyNetworkProxy() {
+	return ConfigureNetworkProxy(
+		_network,
+		_dataPort,
+		_networkSession,
+		_websiteDataManager,
+		_webContext);
 }
 
 bool Instance::permissionRequest(WebKitPermissionRequest *request) {
@@ -1555,6 +1913,7 @@ bool Instance::startDataServer() {
 
 	_dataServer.emplace(
 		(_dataPassword = GLib::uuid_string_random()).c_str(),
+		_network,
 		[=](
 				QTcpSocket *socket,
 				const QByteArray &id,
@@ -1687,6 +2046,9 @@ void Instance::dataRequest(
 	requestedOffset += useLength;
 	requestedLimit -= useLength;
 
+	if (!_dataRequestHandler) {
+		return;
+	}
 	_dataRequestHandler({
 		.id = resourceId,
 		.offset = requestedOffset,
@@ -1730,7 +2092,9 @@ ResolveResult Instance::resolve() {
 				&& result
 				&& *result != ResolveResult::Success) {
 			_platform = Platform::Any;
-			stopProcess();
+			if (!stopProcess()) {
+				return ResolveResult::IPCFailure;
+			}
 			startProcess();
 			return resolve();
 		}
@@ -1868,7 +2232,9 @@ void Instance::focus() {
 }
 
 void Instance::setInteractionHandler(Fn<void()> handler) {
-	_interactionHandler = std::move(handler);
+	if (!_callbacksDetached) {
+		_interactionHandler = std::move(handler);
+	}
 }
 
 QWidget *Instance::widget() {
@@ -2349,6 +2715,12 @@ void Instance::startProcess() {
 
 	auto serviceLauncher = Gio::SubprocessLauncher::new_(
 		Gio::SubprocessFlags::NONE_);
+	serviceLauncher.set_child_setup([] {
+		if (::setpgid(0, 0) != 0) {
+			::_exit(127);
+		}
+	});
+	serviceLauncher.unsetenv("__EGL_VENDOR_LIBRARY_DIRS");
 
 	if (_platform == Platform::Wayland
 			&& _mode != WindowMode::External
@@ -2393,12 +2765,32 @@ void Instance::startProcess() {
 	}
 
 	_serviceProcess = *serviceProcess;
+	const auto processId = ParseProcessId(_serviceProcess.get_identifier());
+	if (!processId) {
+		LOG(("WebView Error: Helper process ID is not available."));
+		_serviceProcess.force_exit();
+		if (WaitForSubprocessExit(_serviceProcess)) {
+			_serviceProcess = nullptr;
+		}
+		return;
+	}
+	errno = 0;
+	const auto processGroup = ::getpgid(*processId);
+	if (processGroup != *processId) {
+		LOG(("WebView Error: Helper process group is not isolated."));
+		_serviceProcess.force_exit();
+		if (WaitForSubprocessExit(_serviceProcess)) {
+			_serviceProcess = nullptr;
+		}
+		return;
+	}
+	_serviceProcessId = *processId;
+	_serviceProcessGroup = *processId;
+	_serviceProcessIdentityEstablished = true;
 
 	const auto socketPath = std::vformat(
 		std::string_view(SocketPath),
-		std::make_format_args(
-			static_cast<const std::string>(
-				_serviceProcess.get_identifier())));
+		std::make_format_args(*processId));
 
 	if (socketPath.empty()) {
 		LOG(("WebView Error: IPC socket path is not set."));
@@ -2418,8 +2810,7 @@ void Instance::startProcess() {
 			Gio::DBusAuthObserver,
 			Gio::IOStream stream,
 			Gio::Credentials credentials) {
-		return credentials.get_unix_pid(nullptr)
-			== std::stoi(_serviceProcess.get_identifier());
+		return credentials.get_unix_pid(nullptr) == *processId;
 	});
 
 	auto dbusServer = Gio::DBusServer::new_sync(
@@ -2478,6 +2869,9 @@ void Instance::startProcess() {
 				Gio::DBusConnection,
 				bool remotePeerVanished,
 				GLib::Error_Ref error) {
+			if (!_stoppingProcess && !stopProcess()) {
+				LOG(("WebView Error: Helper shutdown was not verified."));
+			}
 			_connected = false;
 			_widget = nullptr;
 			GLib::MainContext::default_().wakeup();
@@ -2506,14 +2900,61 @@ void Instance::startProcess() {
 	_dbusServer.disconnect(newConnection);
 }
 
-void Instance::stopProcess() {
+bool Instance::stopProcess() {
+	if (_stoppingProcess) {
+		return false;
+	}
+	_stoppingProcess = true;
+	const auto guard = gsl::finally([&] {
+		_stoppingProcess = false;
+	});
 	if (_dbusServer) {
 		_dbusServer.stop();
 	}
-	if (_serviceProcess) {
-		_serviceProcess.send_signal(SIGTERM);
+	if (!_serviceProcess) {
+		_compositor = nullptr;
+		return !_serviceProcessId
+			&& !_serviceProcessGroup
+			&& !_serviceProcessIdentityEstablished
+			&& !_serviceProcessGroupSignalAttempted
+			&& !_serviceProcessGroupSignalSucceeded
+			&& !_serviceProcessWaited;
+	}
+	const auto processState = VerifyStoredProcess(
+		_serviceProcess,
+		_serviceProcessId,
+		_serviceProcessGroup,
+		_serviceProcessIdentityEstablished);
+	if (processState == StoredProcessState::Matching
+		&& !_serviceProcessGroupSignalSucceeded) {
+		_serviceProcessGroupSignalAttempted = true;
+		_serviceProcessGroupSignalSucceeded = SignalProcessGroup(
+			_serviceProcessGroup);
+	}
+	auto helperStopped = _serviceProcessWaited;
+	if (!helperStopped) {
+		helperStopped = WaitForSubprocessExit(_serviceProcess);
+		_serviceProcessWaited = helperStopped;
+	}
+	const auto groupStopped = WaitForProcessGroupExit(_serviceProcessGroup);
+	const auto processValid = (processState == StoredProcessState::Matching)
+		|| (processState == StoredProcessState::Terminated
+			&& helperStopped
+			&& groupStopped);
+	const auto success = processValid
+		&& helperStopped
+		&& groupStopped;
+	if (success) {
+		_serviceProcess = nullptr;
+		::base::take(_serviceProcessId);
+		::base::take(_serviceProcessGroup);
+		_serviceProcessIdentityEstablished = false;
+		_serviceProcessGroupSignalAttempted = false;
+		_serviceProcessGroupSignalSucceeded = false;
+		_serviceProcessWaited = false;
 	}
 	_compositor = nullptr;
+	return success;
 }
 
 void Instance::updateHistoryStates() {
@@ -2582,7 +3023,10 @@ void Instance::registerMasterMethodHandlers() {
 			const std::string &uri,
 			bool newWindow) {
 		if (newWindow) {
-			if (_navigationStartHandler
+			if (_network.mode == NetworkMode::HttpProxy) {
+				_master.complete_navigation_started(invocation, false);
+				return true;
+			} else if (_navigationStartHandler
 					&& _navigationStartHandler(uri, true)) {
 				if (_platform == Platform::Any
 						|| _mode == WindowMode::External) {
@@ -2611,6 +3055,20 @@ void Instance::registerMasterMethodHandlers() {
 			_master.complete_navigation_done(invocation);
 		} else {
 			invocation.return_gerror(MethodError());
+		}
+		return true;
+	});
+
+	_master.signal_handle_external_navigation().connect([=](
+			Master,
+			Gio::DBusMethodInvocation invocation,
+			const std::string &uri) {
+		const auto callback = (_network.mode == NetworkMode::HttpProxy)
+			? _externalNavigationHandler
+			: nullptr;
+		_master.complete_external_navigation(invocation);
+		if (callback) {
+			callback(uri);
 		}
 		return true;
 	});
@@ -2688,12 +3146,14 @@ void Instance::registerMasterMethodHandlers() {
 			const std::string &title,
 			bool canGoBack,
 			bool canGoForward) {
-		_navigationHistoryState = NavigationHistoryState{
-			.url = url,
-			.title = title,
-			.canGoBack = canGoBack,
-			.canGoForward = canGoForward,
-		};
+		if (!_callbacksDetached) {
+			_navigationHistoryState = NavigationHistoryState{
+				.url = url,
+				.title = title,
+				.canGoBack = canGoBack,
+				.canGoForward = canGoForward,
+			};
+		}
 		_master.complete_navigation_state_update(invocation);
 		return true;
 	});
@@ -2838,7 +3298,16 @@ void Instance::registerHelperMethodHandlers() {
 			int marginBottom,
 			int initialWidth,
 			int initialHeight,
-			bool allowThirdPartyCookies) {
+			bool allowThirdPartyCookies,
+			int networkMode,
+			const std::string &proxyHost,
+			std::uint16_t proxyPort,
+			const std::string &proxyUsername,
+			const std::string &proxyPassword,
+			std::uint16_t dataPort,
+			const std::string &dataPassword) {
+		_dataPort = dataPort;
+		_dataPassword = dataPassword;
 		if (create({
 			.opaqueBg = QColor(r, g, b, a),
 			.userDataPath = path,
@@ -2853,6 +3322,15 @@ void Instance::registerHelperMethodHandlers() {
 				marginBottom),
 			.initialSize = QSize(initialWidth, initialHeight),
 			.shellMessageToken = shellMessageToken,
+			.network = {
+				.mode = NetworkMode(networkMode),
+				.proxy = {
+					.host = proxyHost,
+					.port = proxyPort,
+					.username = proxyUsername,
+					.password = proxyPassword,
+				},
+			},
 		})) {
 			_helper.complete_create(invocation);
 		} else {
@@ -2999,10 +3477,11 @@ Available Availability() {
 }
 
 std::unique_ptr<Interface> CreateInstance(Config config) {
-	auto result = std::make_unique<Instance>(true, config.mode);
-	if (!result->create(std::move(config))) {
+	if (!ValidNetworkConfig(config.network)) {
 		return nullptr;
 	}
+	auto result = std::make_unique<Instance>(true, config.mode);
+	result->initialize(std::move(config));
 	return result;
 }
 

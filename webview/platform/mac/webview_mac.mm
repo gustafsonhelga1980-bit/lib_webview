@@ -8,8 +8,10 @@
 
 #include "webview/webview_data_stream.h"
 #include "webview/webview_data_stream_memory.h"
+#include "webview/webview_embed.h"
 #include "base/algorithm.h"
 #include "base/debug_log.h"
+#include "base/never_freed_pointer.h"
 #include "base/unique_qptr.h"
 #include "base/weak_ptr.h"
 #include "base/flat_map.h"
@@ -23,7 +25,12 @@
 #include <QtGui/QWindow>
 #include <QtWidgets/QWidget>
 
+#include <algorithm>
+#include <atomic>
+#include <utility>
+
 #import <Foundation/Foundation.h>
+#import <Network/Network.h>
 #import <WebKit/WebKit.h>
 
 // Private WebKit API. Everything using it is guarded by respondsToSelector,
@@ -35,10 +42,24 @@
 @interface WKPreferences (WebviewPrivate)
 + (NSArray<id<WebviewWKFeature>> *)_features;
 + (NSArray<id<WebviewWKFeature>> *)_internalDebugFeatures;
+- (BOOL)_isEnabledForFeature:(id<WebviewWKFeature>)feature;
 - (void)_setEnabled:(BOOL)value forFeature:(id<WebviewWKFeature>)feature;
 - (void)_setEnabled:(BOOL)value
 	forInternalDebugFeature:(id<WebviewWKFeature>)feature;
+- (BOOL)_peerConnectionEnabled;
+- (void)_setPeerConnectionEnabled:(BOOL)value;
+- (BOOL)_mediaDevicesEnabled;
+- (void)_setMediaDevicesEnabled:(BOOL)value;
+- (BOOL)_screenCaptureEnabled;
+- (void)_setScreenCaptureEnabled:(BOOL)value;
+- (BOOL)_dnsPrefetchingEnabled;
+- (void)_setDNSPrefetchingEnabled:(BOOL)value;
 @end // @interface WKPreferences (WebviewPrivate)
+
+@interface WKWebViewConfiguration (WebviewPrivate)
+- (BOOL)_mediaCaptureEnabled;
+- (void)_setMediaCaptureEnabled:(BOOL)value;
+@end // @interface WKWebViewConfiguration (WebviewPrivate)
 
 namespace {
 
@@ -46,6 +67,8 @@ constexpr auto kDataUrlScheme = std::string_view("desktopappresource");
 constexpr auto kFullDomain = std::string_view("desktopappresource://domain/");
 constexpr auto kPartsCacheLimit = 32 * 1024 * 1024;
 constexpr auto kUuidSize = 16;
+constexpr auto kProxyHost = std::string_view("127.0.0.1");
+constexpr auto kMaxProxyCredentialSize = 255;
 
 using TaskPointer = id<WKURLSchemeTask>;
 
@@ -74,6 +97,130 @@ using TaskPointer = id<WKURLSchemeTask>;
 		}
 	}
 	return nil;
+}
+
+[[nodiscard]] bool ValidCredential(const std::string &value) {
+	return !value.empty()
+		&& value.size() <= kMaxProxyCredentialSize
+		&& value.find('\0') == std::string::npos;
+}
+
+[[nodiscard]] bool ValidHttpProxy(const Webview::HttpProxy &proxy) {
+	return proxy.host == kProxyHost
+		&& proxy.port
+		&& ValidCredential(proxy.username)
+		&& ValidCredential(proxy.password);
+}
+
+[[nodiscard]] bool DisableManagedNetworkFeatures(
+		WKWebViewConfiguration *configuration) {
+	WKPreferences *preferences = configuration.preferences;
+	if (![configuration respondsToSelector:@selector(_setMediaCaptureEnabled:)]
+		|| ![configuration respondsToSelector:@selector(_mediaCaptureEnabled)]
+		|| ![preferences respondsToSelector:@selector(_setPeerConnectionEnabled:)]
+		|| ![preferences respondsToSelector:@selector(_peerConnectionEnabled)]
+		|| ![preferences respondsToSelector:@selector(_setMediaDevicesEnabled:)]
+		|| ![preferences respondsToSelector:@selector(_mediaDevicesEnabled)]
+		|| ![preferences respondsToSelector:@selector(_setScreenCaptureEnabled:)]
+		|| ![preferences respondsToSelector:@selector(_screenCaptureEnabled)]
+		|| ![preferences respondsToSelector:@selector(_setDNSPrefetchingEnabled:)]
+		|| ![preferences respondsToSelector:@selector(_dnsPrefetchingEnabled)]
+		|| ![WKPreferences respondsToSelector:@selector(_features)]
+		|| ![preferences respondsToSelector:@selector(_setEnabled:forFeature:)]
+		|| ![preferences respondsToSelector:@selector(_isEnabledForFeature:)]) {
+		return false;
+	}
+
+	const auto webTransport = FindFeature(
+		[WKPreferences _features],
+		@"WebTransportEnabled");
+
+	[configuration _setMediaCaptureEnabled:NO];
+	[preferences _setPeerConnectionEnabled:NO];
+	[preferences _setMediaDevicesEnabled:NO];
+	[preferences _setScreenCaptureEnabled:NO];
+	[preferences _setDNSPrefetchingEnabled:NO];
+	if (webTransport) {
+		[preferences _setEnabled:NO forFeature:webTransport];
+	}
+	preferences.javaScriptCanOpenWindowsAutomatically = NO;
+
+	return ![configuration _mediaCaptureEnabled]
+		&& ![preferences _peerConnectionEnabled]
+		&& ![preferences _mediaDevicesEnabled]
+		&& ![preferences _screenCaptureEnabled]
+		&& ![preferences _dnsPrefetchingEnabled]
+		&& (!webTransport
+			|| ![preferences _isEnabledForFeature:webTransport]);
+}
+
+[[nodiscard]] nw_proxy_config_t CreateHttpProxyConfiguration(
+		const Webview::HttpProxy &proxy) API_AVAILABLE(macos(14.0)) {
+	const auto service = std::to_string(proxy.port);
+	const auto endpoint = nw_endpoint_create_host(
+		proxy.host.c_str(),
+		service.c_str());
+	if (!endpoint) {
+		return nil;
+	}
+	const auto result = nw_proxy_config_create_http_connect(endpoint, nullptr);
+	nw_release(endpoint);
+	if (!result) {
+		return nil;
+	}
+	nw_proxy_config_set_username_and_password(
+		result,
+		proxy.username.c_str(),
+		proxy.password.c_str());
+	nw_proxy_config_set_failover_allowed(result, false);
+	if (nw_proxy_config_get_failover_allowed(result)) {
+		nw_release(result);
+		return nil;
+	}
+	return result;
+}
+
+[[nodiscard]] bool ManagedNavigationAllowed(
+		NSURL *url,
+		const std::string &dataDomain) {
+	if (!url) {
+		return false;
+	}
+	NSString *scheme = url.scheme.lowercaseString;
+	if ([scheme isEqualToString:@"http"]
+		|| [scheme isEqualToString:@"https"]
+		|| [scheme isEqualToString:@"about"]
+		|| [scheme isEqualToString:@"blob"]
+		|| [scheme isEqualToString:@"data"]) {
+		return true;
+	}
+	NSString *absolute = url.absoluteString;
+	const auto value = absolute ? [absolute UTF8String] : nullptr;
+	return value && std::string_view(value).starts_with(dataDomain);
+}
+
+[[nodiscard]] bool IsDownloadResponse(WKNavigationResponse *response) {
+	if (!response.canShowMIMEType) {
+		return true;
+	}
+	const auto http = [response.response isKindOfClass:[NSHTTPURLResponse class]]
+		? (NSHTTPURLResponse*)response.response
+		: nil;
+	NSString *disposition = nil;
+	for (id key in http.allHeaderFields) {
+		if ([key isKindOfClass:[NSString class]]
+			&& [(NSString*)key caseInsensitiveCompare:@"Content-Disposition"]
+				== NSOrderedSame) {
+			const auto value = http.allHeaderFields[key];
+			disposition = [value isKindOfClass:[NSString class]]
+				? (NSString*)value
+				: [value description];
+			break;
+		}
+	}
+	return disposition
+		&& [disposition rangeOfString:@"attachment"
+			options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
 
 void DisableClipboardReading(WKPreferences *preferences) {
@@ -108,12 +255,15 @@ void DisableClipboardReading(WKPreferences *preferences) {
 
 } // namespace
 
-@interface Handler : NSObject<WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler> {
+@interface Handler : NSObject<WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler, NSURLSessionDelegate> {
 }
 
-- (id) initWithMessageHandler:(std::function<void(Webview::Message)>)messageHandler navigationStartHandler:(std::function<bool(std::string,bool)>)navigationStartHandler navigationDoneHandler:(std::function<void(bool)>)navigationDoneHandler dialogHandler:(std::function<Webview::DialogResult(Webview::DialogArgs)>)dialogHandler dataRequested:(std::function<void(id<WKURLSchemeTask>,bool)>)dataRequested updateStates:(std::function<void()>)updateStates dataDomain:(std::string)dataDomain;
+- (id) initWithMessageHandler:(std::function<void(Webview::Message)>)messageHandler navigationStartHandler:(std::function<bool(std::string,bool)>)navigationStartHandler navigationDoneHandler:(std::function<void(bool)>)navigationDoneHandler externalNavigationHandler:(std::function<void(std::string)>)externalNavigationHandler dialogHandler:(std::function<Webview::DialogResult(Webview::DialogArgs)>)dialogHandler dataRequested:(std::function<void(id<WKURLSchemeTask>,bool)>)dataRequested updateStates:(std::function<void()>)updateStates dataDomain:(std::string)dataDomain networkManaged:(bool)networkManaged redirectConfiguration:(NSURLSessionConfiguration *)redirectConfiguration;
+- (BOOL) redirectSessionValid;
+- (BOOL) shutdown:(BOOL)ownerRequested;
 - (void) userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message;
 - (void) webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler;
+- (void) webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler;
 - (void) observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context;
 - (void) webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation;
 - (void) webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error;
@@ -122,8 +272,10 @@ void DisableClipboardReading(WKPreferences *preferences) {
 - (void) webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler;
 - (void) webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL result))completionHandler;
 - (void) webView:(WKWebView *)webView runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSString *result))completionHandler;
+- (void) webView:(WKWebView *)webView requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type decisionHandler:(void (^)(WKPermissionDecision decision))decisionHandler;
 - (void) webView:(WKWebView *)webView startURLSchemeTask:(id <WKURLSchemeTask>)task;
 - (void) webView:(WKWebView *)webView stopURLSchemeTask:(id <WKURLSchemeTask>)task;
+- (void) URLSession:(NSURLSession *)session didBecomeInvalidWithError:(NSError *)error;
 - (void) dealloc;
 
 @end // @interface Handler
@@ -132,25 +284,69 @@ void DisableClipboardReading(WKPreferences *preferences) {
 	std::function<void(Webview::Message)> _messageHandler;
 	std::function<bool(std::string,bool)> _navigationStartHandler;
 	std::function<void(bool)> _navigationDoneHandler;
+	std::function<void(std::string)> _externalNavigationHandler;
 	std::function<Webview::DialogResult(Webview::DialogArgs)> _dialogHandler;
 	std::function<void(id<WKURLSchemeTask> task, bool started)> _dataRequested;
 	std::function<void()> _updateStates;
 	std::string _dataDomain;
+	bool _networkManaged;
+	std::atomic<bool> _shutdownStarted;
+	std::atomic<bool> _ownerShutdownRequested;
+	NSURLSession *_redirectSession;
+	nw_proxy_config_t _redirectProxyConfiguration;
+	std::atomic<bool> _redirectSessionInvalidated;
 	base::flat_map<TaskPointer, NSURLSessionDataTask*> _redirectedTasks;
 	base::has_weak_ptr _guard;
 }
 
-- (id) initWithMessageHandler:(std::function<void(Webview::Message)>)messageHandler navigationStartHandler:(std::function<bool(std::string,bool)>)navigationStartHandler navigationDoneHandler:(std::function<void(bool)>)navigationDoneHandler dialogHandler:(std::function<Webview::DialogResult(Webview::DialogArgs)>)dialogHandler dataRequested:(std::function<void(id<WKURLSchemeTask>,bool)>)dataRequested updateStates:(std::function<void()>)updateStates dataDomain:(std::string)dataDomain {
+- (id) initWithMessageHandler:(std::function<void(Webview::Message)>)messageHandler navigationStartHandler:(std::function<bool(std::string,bool)>)navigationStartHandler navigationDoneHandler:(std::function<void(bool)>)navigationDoneHandler externalNavigationHandler:(std::function<void(std::string)>)externalNavigationHandler dialogHandler:(std::function<Webview::DialogResult(Webview::DialogArgs)>)dialogHandler dataRequested:(std::function<void(id<WKURLSchemeTask>,bool)>)dataRequested updateStates:(std::function<void()>)updateStates dataDomain:(std::string)dataDomain networkManaged:(bool)networkManaged redirectConfiguration:(NSURLSessionConfiguration *)redirectConfiguration {
 	if (self = [super init]) {
 		_messageHandler = std::move(messageHandler);
 		_navigationStartHandler = std::move(navigationStartHandler);
 		_navigationDoneHandler = std::move(navigationDoneHandler);
+		_externalNavigationHandler = std::move(externalNavigationHandler);
 		_dialogHandler = std::move(dialogHandler);
 		_dataRequested = std::move(dataRequested);
 		_updateStates = std::move(updateStates);
 		_dataDomain = std::move(dataDomain);
+		_networkManaged = networkManaged;
+		_shutdownStarted.store(false, std::memory_order_relaxed);
+		_ownerShutdownRequested.store(false, std::memory_order_relaxed);
+		_redirectProxyConfiguration = nil;
+		if (@available(macOS 14, *)) {
+			if (redirectConfiguration) {
+				_redirectProxyConfiguration
+					= redirectConfiguration.proxyConfigurations.firstObject;
+				if (_redirectProxyConfiguration) {
+					nw_retain(_redirectProxyConfiguration);
+				}
+			}
+		}
+		_redirectSession = redirectConfiguration
+			? [[NSURLSession
+				sessionWithConfiguration:redirectConfiguration
+				delegate:self
+				delegateQueue:nil] retain]
+			: nil;
+		_redirectSessionInvalidated.store(
+			!_redirectSession,
+			std::memory_order_relaxed);
 	}
 	return self;
+}
+
+- (BOOL) redirectSessionValid {
+	if (!_networkManaged) {
+		return YES;
+	}
+	if (@available(macOS 14, *)) {
+		const auto applied = _redirectSession.configuration.proxyConfigurations;
+		return _redirectSession
+			&& _redirectProxyConfiguration
+			&& applied.count == 1
+			&& applied.firstObject == _redirectProxyConfiguration;
+	}
+	return NO;
 }
 
 - (void) userContentController:(WKUserContentController *)userContentController
@@ -170,13 +366,36 @@ void DisableClipboardReading(WKPreferences *preferences) {
 }
 
 - (void) webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
-	NSString *string = [[[navigationAction request] URL] absoluteString];
+	NSURL *nativeUrl = navigationAction.request.URL;
+	NSString *string = nativeUrl.absoluteString;
 	WKFrameInfo *target = [navigationAction targetFrame];
 	const auto newWindow = !target;
-	const auto url = [string UTF8String];
+	const auto url = string ? [string UTF8String] : "";
+	if (_networkManaged) {
+		if (@available(macOS 11.0, *)) {
+			if (navigationAction.shouldPerformDownload) {
+				decisionHandler(WKNavigationActionPolicyCancel);
+				return;
+			}
+		}
+	}
+	if (_networkManaged
+		&& (newWindow || !ManagedNavigationAllowed(nativeUrl, _dataDomain))) {
+		const auto notify = (navigationAction.navigationType
+			== WKNavigationTypeLinkActivated)
+			? _externalNavigationHandler
+			: nullptr;
+		decisionHandler(WKNavigationActionPolicyCancel);
+		if (notify) {
+			notify(url);
+		}
+		return;
+	}
 	if (newWindow) {
 		if (_navigationStartHandler && _navigationStartHandler(url, true)) {
-			QDesktopServices::openUrl(QString::fromUtf8(url));
+			if (!_networkManaged) {
+				QDesktopServices::openUrl(QString::fromUtf8(url));
+			}
 		}
 		decisionHandler(WKNavigationActionPolicyCancel);
 	} else {
@@ -189,6 +408,12 @@ void DisableClipboardReading(WKPreferences *preferences) {
 			decisionHandler(WKNavigationActionPolicyAllow);
 		}
 	}
+}
+
+- (void) webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+	decisionHandler((_networkManaged && IsDownloadResponse(navigationResponse))
+		? WKNavigationResponsePolicyCancel
+		: WKNavigationResponsePolicyAllow);
 }
 
 - (void) observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context {
@@ -218,8 +443,11 @@ void DisableClipboardReading(WKPreferences *preferences) {
 }
 
 - (nullable WKWebView *) webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures {
+	if (_networkManaged) {
+		return nil;
+	}
 	NSString *string = [[[navigationAction request] URL] absoluteString];
-	const auto url = [string UTF8String];
+	const auto url = string ? [string UTF8String] : "";
 	if (_navigationStartHandler && _navigationStartHandler(url, true)) {
 		QDesktopServices::openUrl(QString::fromUtf8(url));
 	}
@@ -289,7 +517,20 @@ void DisableClipboardReading(WKPreferences *preferences) {
 	}
 }
 
+- (void) webView:(WKWebView *)webView requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type decisionHandler:(void (^)(WKPermissionDecision decision))decisionHandler {
+	decisionHandler(_networkManaged
+		? WKPermissionDecisionDeny
+		: WKPermissionDecisionPrompt);
+}
+
 - (void) webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)task {
+	if (_shutdownStarted.load(std::memory_order_acquire)) {
+		[task didFailWithError:[NSError
+			errorWithDomain:@"org.telegram.desktop"
+			code:NSURLErrorCancelled
+			userInfo:nil]];
+		return;
+	}
 	if (![self processRedirect:task]) {
 		_dataRequested(task, true);
 	}
@@ -315,7 +556,10 @@ void DisableClipboardReading(WKPreferences *preferences) {
 
 	const auto weak = base::make_weak(&_guard);
 
-	NSURLSessionDataTask *dataTask = [[NSURLSession sharedSession]
+	NSURLSession *session = _redirectSession
+		? _redirectSession
+		: [NSURLSession sharedSession];
+	NSURLSessionDataTask *dataTask = [session
 		dataTaskWithRequest:redirected
 		completionHandler:^(
 				NSData * _Nullable data,
@@ -327,27 +571,34 @@ void DisableClipboardReading(WKPreferences *preferences) {
 			crl::on_main([=] {
 				if (weak) {
 					const auto i = _redirectedTasks.find(task);
-					if (i == end(_redirectedTasks)) {
-						return;
-					}
-					NSURLSessionDataTask *dataTask = i->second;
-					_redirectedTasks.erase(i);
+					if (i != end(_redirectedTasks)) {
+						NSURLSessionDataTask *dataTask = i->second;
+						_redirectedTasks.erase(i);
 
-					if (error) {
-						[task didFailWithError:error];
-					} else {
-						[task didReceiveResponse:response];
-						[task didReceiveData:data];
-						[task didFinish];
+						if (error) {
+							[task didFailWithError:error];
+						} else {
+							[task didReceiveResponse:response];
+							[task didReceiveData:data];
+							[task didFinish];
+						}
+						[task release];
+						[dataTask release];
 					}
-					[task release];
-					[dataTask release];
 				}
 				if (response) [response release];
 				if (error) [error release];
 				if (data) [data release];
 			});
 		}];
+	[redirected release];
+	if (!dataTask) {
+		[task didFailWithError:[NSError
+			errorWithDomain:@"org.telegram.desktop"
+			code:NSURLErrorCannotConnectToHost
+			userInfo:nil]];
+		return YES;
+	}
 
 	[task retain];
 	[dataTask retain];
@@ -371,16 +622,39 @@ void DisableClipboardReading(WKPreferences *preferences) {
 	}
 }
 
+- (BOOL) shutdown:(BOOL)ownerRequested {
+	_externalNavigationHandler = nullptr;
+	if (ownerRequested) {
+		_ownerShutdownRequested.store(true, std::memory_order_release);
+	}
+	if (!_shutdownStarted.exchange(true, std::memory_order_acq_rel)) {
+		for (const auto &[task, dataTask] : base::take(_redirectedTasks)) {
+			[task didFailWithError:[NSError
+				errorWithDomain:@"org.telegram.desktop"
+				code:NSURLErrorCancelled
+				userInfo:nil]];
+			[task release];
+			[dataTask cancel];
+			[dataTask release];
+		}
+		[_redirectSession invalidateAndCancel];
+	}
+	return _redirectSessionInvalidated.load(std::memory_order_acquire);
+}
+
+- (void) URLSession:(NSURLSession *)session
+		didBecomeInvalidWithError:(NSError *)error {
+	_redirectSessionInvalidated.store(true, std::memory_order_release);
+	if (_ownerShutdownRequested.load(std::memory_order_acquire)) {
+		crl::on_main([] { Webview::CloseAll(); });
+	}
+}
+
 - (void) dealloc {
-	for (const auto &[task, dataTask] : base::take(_redirectedTasks)) {
-		NSError *error = [NSError
-			errorWithDomain:@"org.telegram.desktop"
-			code:404
-			userInfo:nil];
-		[task didFailWithError:error];
-		[task release];
-		[dataTask cancel];
-		[dataTask release];
+	[self shutdown:NO];
+	[_redirectSession release];
+	if (_redirectProxyConfiguration) {
+		nw_release(_redirectProxyConfiguration);
 	}
 	[super dealloc];
 }
@@ -394,6 +668,8 @@ class Instance final : public Interface, public base::has_weak_ptr {
 public:
 	explicit Instance(Config config);
 	~Instance();
+	[[nodiscard]] bool valid() const;
+	[[nodiscard]] bool shutdown() override;
 
 	void navigate(std::string url) override;
 	void navigateToData(std::string id) override;
@@ -473,6 +749,8 @@ private:
 	base::unique_qptr<QWidget> _widget;
 	std::string _dataProtocol;
 	std::string _dataDomain;
+	std::string _managedRouteKey;
+	bool _managedRouteOwned = false;
 	std::function<DataResult(DataRequest)> _dataRequestHandler;
 	rpl::variable<NavigationHistoryState> _navigationHistoryState;
 
@@ -504,6 +782,111 @@ private:
 	return result;
 }
 
+[[nodiscard]] NSUUID *ManagedUuidFromToken(const std::string &token) {
+	constexpr auto kMask = std::string_view("VLESS-WEBVIEW-v1");
+	constexpr auto kLegacy = std::string_view("VLESS-LEGACY-WV1");
+	static_assert(kMask.size() == kUuidSize);
+	static_assert(kLegacy.size() == kUuidSize);
+
+	auto bytes = std::string();
+	if (token == LegacyStorageIdToken().toStdString()) {
+		bytes = kLegacy;
+	} else if (token.size() == kUuidSize) {
+		bytes = token;
+		for (auto i = std::size_t(); i != bytes.size(); ++i) {
+			bytes[i] ^= kMask[i];
+		}
+	} else {
+		return nil;
+	}
+	return UuidFromToken(bytes);
+}
+
+struct ManagedDataStoreRoute {
+	ManagedDataStoreRoute(
+			WKWebsiteDataStore *dataStore,
+			nw_proxy_config_t configuration,
+			const HttpProxy &proxy)
+	: dataStore([dataStore retain])
+	, configuration(configuration)
+	, proxy(proxy) {
+		nw_retain(configuration);
+	}
+
+	~ManagedDataStoreRoute() {
+		nw_release(configuration);
+		[dataStore release];
+	}
+
+	WKWebsiteDataStore *dataStore = nil;
+	nw_proxy_config_t configuration = nil;
+	HttpProxy proxy;
+	int owners = 1;
+};
+
+using ManagedDataStoreRouteMap = base::flat_map<
+	std::string,
+	std::unique_ptr<ManagedDataStoreRoute>>;
+
+[[nodiscard]] ManagedDataStoreRouteMap &ManagedDataStoreRoutes() {
+	static auto result = base::NeverFreedPointer<ManagedDataStoreRouteMap>();
+	result.createIfNull();
+	return *result;
+}
+
+[[nodiscard]] bool SameHttpProxy(
+		const HttpProxy &a,
+		const HttpProxy &b) {
+	return a.host == b.host
+		&& a.port == b.port
+		&& a.username == b.username
+		&& a.password == b.password;
+}
+
+[[nodiscard]] ManagedDataStoreRoute *AcquireManagedDataStoreRoute(
+		const std::string &key,
+		WKWebsiteDataStore *dataStore,
+		nw_proxy_config_t configuration,
+		const HttpProxy &proxy) API_AVAILABLE(macos(14.0)) {
+	auto &routes = ManagedDataStoreRoutes();
+	const auto i = routes.find(key);
+	if (i != end(routes)) {
+		auto &route = *i->second;
+		const auto applied = route.dataStore.proxyConfigurations;
+		if (!SameHttpProxy(route.proxy, proxy)
+			|| applied.count != 1
+			|| applied.firstObject != route.configuration) {
+			return nullptr;
+		}
+		++route.owners;
+		return &route;
+	}
+
+	dataStore.proxyConfigurations = @[ configuration ];
+	const auto applied = dataStore.proxyConfigurations;
+	if (applied.count != 1 || applied.firstObject != configuration) {
+		return nullptr;
+	}
+	auto route = std::make_unique<ManagedDataStoreRoute>(
+		dataStore,
+		configuration,
+		proxy);
+	const auto result = route.get();
+	routes.emplace(key, std::move(route));
+	return result;
+}
+
+void ReleaseManagedDataStoreRoute(const std::string &key) {
+	auto &routes = ManagedDataStoreRoutes();
+	const auto i = routes.find(key);
+	if (i == end(routes)) {
+		return;
+	}
+	if (!--i->second->owners) {
+		routes.erase(i);
+	}
+}
+
 Instance::Instance(Config config) {
 	const auto weak = base::make_weak(this);
 	const auto handleDataRequest = [=](id<WKURLSchemeTask> task, bool started) {
@@ -514,8 +897,8 @@ Instance::Instance(Config config) {
 		}
 	};
 
+	const auto managed = (config.network.mode == NetworkMode::HttpProxy);
 	WKWebViewConfiguration *configuration = [[WKWebViewConfiguration alloc] init];
-	_manager = configuration.userContentController;
 	_dataProtocol = kDataUrlScheme;
 	_dataDomain = kFullDomain;
 	if (!config.dataProtocolOverride.empty()) {
@@ -528,21 +911,91 @@ Instance::Instance(Config config) {
 	if (config.safe) {
 		[configuration.preferences setValue:@NO forKey:@"fraudulentWebsiteWarningEnabled"];
 	}
+	WKWebsiteDataStore *dataStore = configuration.websiteDataStore;
+	if (@available(macOS 14, *)) {
+		NSUUID *uuid = managed
+			? ManagedUuidFromToken(config.userDataToken)
+			: ((config.userDataToken != LegacyStorageIdToken().toStdString())
+				? UuidFromToken(config.userDataToken)
+				: nil);
+		if (uuid) {
+			dataStore = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+			if (managed) {
+				_managedRouteKey = UuidToToken(uuid);
+			}
+			[configuration setWebsiteDataStore:dataStore];
+			[uuid release];
+		} else if (managed) {
+			[configuration release];
+			return;
+		}
+	}
+	NSURLSessionConfiguration *redirectConfiguration = nil;
+	if (managed) {
+		if (@available(macOS 14, *)) {
+			if (!ValidHttpProxy(config.network.proxy)
+				|| !DisableManagedNetworkFeatures(configuration)) {
+				[configuration release];
+				return;
+			}
+			const auto proxyConfiguration = CreateHttpProxyConfiguration(
+				config.network.proxy);
+			if (!proxyConfiguration) {
+				[configuration release];
+				return;
+			}
+			const auto route = AcquireManagedDataStoreRoute(
+				_managedRouteKey,
+				dataStore,
+				proxyConfiguration,
+				config.network.proxy);
+			if (route) {
+				_managedRouteOwned = true;
+				dataStore = route->dataStore;
+				[configuration setWebsiteDataStore:dataStore];
+				redirectConfiguration
+					= [NSURLSessionConfiguration ephemeralSessionConfiguration];
+				redirectConfiguration.URLCache = nil;
+				redirectConfiguration.URLCredentialStorage = nil;
+				redirectConfiguration.requestCachePolicy
+					= NSURLRequestReloadIgnoringLocalCacheData;
+				redirectConfiguration.proxyConfigurations
+					= @[ route->configuration ];
+				const auto applied = redirectConfiguration.proxyConfigurations;
+				if (applied.count != 1
+					|| applied.firstObject != route->configuration) {
+					redirectConfiguration = nil;
+				}
+			}
+			nw_release(proxyConfiguration);
+			if (!redirectConfiguration) {
+				[configuration release];
+				return;
+			}
+		} else {
+			[configuration release];
+			return;
+		}
+	}
 	DisableClipboardReading(configuration.preferences);
 	const auto updateStates = [=] {
 		updateHistoryStates();
 	};
-	_handler = [[Handler alloc] initWithMessageHandler:config.messageHandler navigationStartHandler:config.navigationStartHandler navigationDoneHandler:config.navigationDoneHandler dialogHandler:config.dialogHandler dataRequested:handleDataRequest updateStates:updateStates dataDomain:_dataDomain];
+	_manager = configuration.userContentController;
+	_handler = [[Handler alloc] initWithMessageHandler:config.messageHandler navigationStartHandler:config.navigationStartHandler navigationDoneHandler:config.navigationDoneHandler externalNavigationHandler:config.externalNavigationHandler dialogHandler:config.dialogHandler dataRequested:handleDataRequest updateStates:updateStates dataDomain:_dataDomain networkManaged:managed redirectConfiguration:redirectConfiguration];
+	if (!_handler || ![_handler redirectSessionValid]) {
+		_manager = nullptr;
+		[configuration release];
+		return;
+	}
 	_dataRequestHandler = std::move(config.dataRequestHandler);
 	[configuration setURLSchemeHandler:_handler forURLScheme:stdToNS(_dataProtocol)];
-	if (@available(macOS 14, *)) {
-		if (config.userDataToken != LegacyStorageIdToken().toStdString()) {
-			NSUUID *uuid = UuidFromToken(config.userDataToken);
-			[configuration setWebsiteDataStore:[WKWebsiteDataStore dataStoreForIdentifier:uuid]];
-			[uuid release];
-		}
-	}
 	_webview = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
+	if (!_webview) {
+		_manager = nullptr;
+		[configuration release];
+		return;
+	}
 	if (@available(macOS 13.3, *)) {
 		_webview.inspectable = config.debug ? YES : NO;
 	}
@@ -575,6 +1028,7 @@ window.external = {
 }
 
 Instance::~Instance() {
+	[[maybe_unused]] const auto stopped = !_handler || [_handler shutdown:NO];
 	if (_eventMonitor) {
 		[NSEvent removeMonitor:_eventMonitor];
 		_eventMonitor = nil;
@@ -583,8 +1037,21 @@ Instance::~Instance() {
 	base::take(_widget);
 	[_manager removeScriptMessageHandlerForName:@"external"];
 	[_webview setNavigationDelegate:nil];
+	[_webview setUIDelegate:nil];
 	[_handler release];
 	[_webview release];
+	if (_managedRouteOwned) {
+		ReleaseManagedDataStoreRoute(_managedRouteKey);
+	}
+}
+
+bool Instance::valid() const {
+	return _webview && _widget;
+}
+
+bool Instance::shutdown() {
+	[_webview stopLoading];
+	return !_handler || [_handler shutdown:YES];
 }
 
 void Instance::TaskFail(TaskPointer task) {
@@ -996,10 +1463,22 @@ bool SeparateStorageIdSupported() {
 }
 
 std::unique_ptr<Interface> CreateInstance(Config config) {
-	if (!Supported()) {
+	if (!Supported() || config.network.mode == NetworkMode::Denied) {
 		return nullptr;
 	}
-	return std::make_unique<Instance>(std::move(config));
+	if (config.network.mode == NetworkMode::HttpProxy) {
+		if (@available(macOS 14, *)) {
+			if (!ValidHttpProxy(config.network.proxy)) {
+				return nullptr;
+			}
+		} else {
+			return nullptr;
+		}
+	} else if (config.network.mode != NetworkMode::System) {
+		return nullptr;
+	}
+	auto result = std::make_unique<Instance>(std::move(config));
+	return result->valid() ? std::move(result) : nullptr;
 }
 
 std::string GenerateStorageToken() {
@@ -1008,19 +1487,29 @@ std::string GenerateStorageToken() {
 
 void ClearStorageDataByToken(const std::string &token) {
 	if (@available(macOS 14, *)) {
-		if (!token.empty() && token != LegacyStorageIdToken().toStdString()) {
-			if (NSUUID *uuid = UuidFromToken(token)) {
-				// removeDataStoreForIdentifier crashes without that (if not created first).
-				WKWebViewConfiguration *configuration = [[WKWebViewConfiguration alloc] init];
-				[configuration setWebsiteDataStore:[WKWebsiteDataStore dataStoreForIdentifier:uuid]];
-				[configuration release];
-
-				[WKWebsiteDataStore
-					removeDataStoreForIdentifier:uuid
-					completionHandler:^(NSError *error) {}];
-				[uuid release];
+		const auto remove = [](NSUUID *uuid) {
+			if (!uuid) {
+				return;
 			}
+			// removeDataStoreForIdentifier crashes without that (if not created first).
+			WKWebViewConfiguration *configuration
+				= [[WKWebViewConfiguration alloc] init];
+			[configuration setWebsiteDataStore:
+				[WKWebsiteDataStore dataStoreForIdentifier:uuid]];
+			[configuration release];
+
+			[WKWebsiteDataStore
+				removeDataStoreForIdentifier:uuid
+				completionHandler:^(NSError *error) {}];
+		};
+		if (!token.empty() && token != LegacyStorageIdToken().toStdString()) {
+			NSUUID *uuid = UuidFromToken(token);
+			remove(uuid);
+			[uuid release];
 		}
+		NSUUID *managedUuid = ManagedUuidFromToken(token);
+		remove(managedUuid);
+		[managedUuid release];
 	}
 }
 

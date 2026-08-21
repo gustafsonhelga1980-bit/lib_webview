@@ -10,6 +10,7 @@
 #include "webview/webview_common.h"
 
 #include <memory>
+#include <cstdint>
 #include <string>
 #include <optional>
 #include <functional>
@@ -61,6 +62,14 @@ public:
 class Interface {
 public:
 	virtual ~Interface() = default;
+	[[nodiscard]] virtual bool creationSucceeded() const {
+		return true;
+	}
+	virtual void detachCallbacks() {
+	}
+	[[nodiscard]] virtual bool shutdown() {
+		return true;
+	}
 
 	virtual void navigate(std::string url) = 0;
 	virtual void navigateToData(std::string id) = 0;
@@ -152,12 +161,31 @@ struct Message {
 	std::string sourceUrl;
 };
 
+enum class NetworkMode {
+	Denied,
+	System,
+	HttpProxy,
+};
+
+struct HttpProxy {
+	std::string host;
+	std::uint16_t port = 0;
+	std::string username;
+	std::string password;
+};
+
+struct NetworkConfig {
+	NetworkMode mode = NetworkMode::Denied;
+	HttpProxy proxy;
+};
+
 struct Config {
 	QWidget *parent = nullptr;
 	QColor opaqueBg;
 	std::function<void(Message)> messageHandler;
 	std::function<bool(std::string,bool)> navigationStartHandler;
 	std::function<void(bool)> navigationDoneHandler;
+	std::function<void(std::string)> externalNavigationHandler;
 	std::function<void()> externalWindowCloseHandler;
 	std::function<DialogResult(DialogArgs)> dialogHandler;
 	AsyncDialogHandler asyncDialogHandler;
@@ -173,6 +201,7 @@ struct Config {
 	QMargins windowMargins;
 	QSize initialSize;
 	std::string shellMessageToken;
+	NetworkConfig network;
 };
 
 struct Available {

@@ -104,11 +104,25 @@ ResolveResult Resolve(Platform platform, WindowMode mode) {
 	LOAD_LIBRARY_SYMBOL(lib, gdk_screen_is_composited);
 	LOAD_LIBRARY_SYMBOL(lib, gdk_screen_get_rgba_visual);
 	LOAD_LIBRARY_SYMBOL(lib, webkit_javascript_result_get_js_value);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_navigation_action_is_user_gesture);
 	LOAD_LIBRARY_SYMBOL(lib, webkit_website_data_manager_new);
 	LOAD_LIBRARY_SYMBOL(lib, webkit_web_context_new_with_website_data_manager);
 	LOAD_LIBRARY_SYMBOL(lib, webkit_network_session_get_cookie_manager);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_network_session_set_proxy_settings);
 	LOAD_LIBRARY_SYMBOL(lib, webkit_website_data_manager_get_cookie_manager);
+	LOAD_LIBRARY_SYMBOL(
+		lib,
+		webkit_website_data_manager_set_network_proxy_settings);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_web_context_set_network_proxy_settings);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_network_proxy_settings_new);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_network_proxy_settings_free);
 	LOAD_LIBRARY_SYMBOL(lib, webkit_cookie_manager_set_accept_policy);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_authentication_request_is_for_proxy);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_authentication_request_is_retry);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_authentication_request_cancel);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_settings_set_enable_dns_prefetching);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_settings_set_enable_media_stream);
+	LOAD_LIBRARY_SYMBOL(lib, webkit_settings_set_enable_webrtc);
 	LOAD_LIBRARY_SYMBOL(lib, gtk_gesture_click_new);
 	LOAD_LIBRARY_SYMBOL(lib, gtk_event_controller_key_new);
 	LOAD_LIBRARY_SYMBOL(lib, gtk_event_controller_get_type);

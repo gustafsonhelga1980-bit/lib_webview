@@ -62,7 +62,31 @@ bool SeparateStorageIdSupported() {
 std::unique_ptr<Interface> CreateInstance(Config config) {
 	if (SystemTooOld()) {
 		return nullptr;
-	} else if (auto result = EdgeChromium::CreateInstance(config)) {
+	}
+	switch (config.network.mode) {
+	case NetworkMode::Denied:
+		return nullptr;
+	case NetworkMode::HttpProxy: {
+		const auto &proxy = config.network.proxy;
+		const auto validCredentials = [](const std::string &value) {
+			return !value.empty()
+				&& value.size() <= 255
+				&& value.find('\0') == std::string::npos;
+		};
+		if (proxy.host != "127.0.0.1"
+			|| !proxy.port
+			|| !validCredentials(proxy.username)
+			|| !validCredentials(proxy.password)) {
+			return nullptr;
+		}
+		return EdgeChromium::CreateInstance(std::move(config));
+	}
+	case NetworkMode::System:
+		break;
+	default:
+		return nullptr;
+	}
+	if (auto result = EdgeChromium::CreateInstance(config)) {
 		return result;
 	}
 	return EdgeHtml::CreateInstance(config);

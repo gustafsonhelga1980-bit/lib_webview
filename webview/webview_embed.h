@@ -17,6 +17,8 @@
 #include <QColor>
 #include <QSize>
 
+#include <memory>
+
 class QString;
 class QWidget;
 class QWindow;
@@ -48,6 +50,7 @@ struct WindowConfig {
 	QMargins windowMargins;
 	QSize initialSize;
 	QString shellMessageToken;
+	NetworkConfig network;
 };
 
 class Window final {
@@ -77,7 +80,9 @@ public:
 	void setMessageHandler(Fn<void(const QJsonDocument&)> handler);
 	void setNavigationStartHandler(Fn<bool(QString,bool)> handler);
 	void setNavigationDoneHandler(Fn<void(bool)> handler);
+	void setExternalNavigationHandler(Fn<void(QString)> handler);
 	void setExternalWindowCloseHandler(Fn<void()> handler);
+	void setCloseHandler(Fn<void()> handler);
 	void setDialogHandler(Fn<DialogResult(DialogArgs)> handler);
 	void setAsyncDialogHandler(AsyncDialogHandler handler);
 	void setDataRequestHandler(Fn<DataResult(DataRequest)> handler);
@@ -94,6 +99,7 @@ public:
 	-> rpl::producer<NavigationHistoryState>;
 
 	[[nodiscard]] ZoomController *zoomController() const;
+	[[nodiscard]] bool close();
 
 	[[nodiscard]] rpl::lifetime &lifetime() {
 		return _lifetime;
@@ -101,9 +107,12 @@ public:
 
 private:
 	bool createWebView(QWidget *parent, const WindowConfig &config);
+	void unregisterWindow();
+	void disableCallbacks();
 	[[nodiscard]] Fn<void(Message)> messageHandler() const;
 	[[nodiscard]] Fn<bool(std::string,bool)> navigationStartHandler() const;
 	[[nodiscard]] Fn<void(bool)> navigationDoneHandler() const;
+	[[nodiscard]] Fn<void(std::string)> externalNavigationHandler() const;
 	[[nodiscard]] Fn<void()> externalWindowCloseHandler() const;
 	[[nodiscard]] Fn<DialogResult(DialogArgs)> dialogHandler() const;
 	[[nodiscard]] AsyncDialogHandler asyncDialogHandler() const;
@@ -113,13 +122,19 @@ private:
 	Fn<void(Message)> _messageHandler;
 	Fn<bool(std::string,bool)> _navigationStartHandler;
 	Fn<void(bool)> _navigationDoneHandler;
+	Fn<void(std::string)> _externalNavigationHandler;
 	Fn<void()> _externalWindowCloseHandler;
+	Fn<void()> _closeHandler;
 	Fn<DialogResult(DialogArgs)> _dialogHandler;
 	AsyncDialogHandler _asyncDialogHandler;
 	Fn<DataResult(DataRequest)> _dataRequestHandler;
 	Fn<void()> _interactionHandler;
 	rpl::lifetime _lifetime;
+	std::shared_ptr<bool> _callbacksEnabled = std::make_shared<bool>(true);
+	bool _registered = false;
 
 };
+
+void CloseAll(Fn<void(bool)> done = nullptr);
 
 } // namespace Webview
